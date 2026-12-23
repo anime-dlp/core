@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anime-dlp"
-version = "1.0.34"
+version = "1.0.35"
 description = "Ядро и CLI-утилита для поиска, просмотра и скачивания аниме с плеера Kodik"
 readme = "README.md"
 requires-python = ">= 3.10"
