@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools >= 77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anime-dlp"
+version = "1.0.34"
+description = "Ядро и CLI-утилита для поиска, просмотра и скачивания аниме с плеера Kodik"
+readme = "README.md"
+requires-python = ">= 3.10"
+license = "MIT"
+authors = [
+    {name = "alttux"},
+]
+keywords = ["anime", "downloader", "cli", "kodik", "core"]
+classifiers = [
+    "Environment :: Console",
+    "Natural Language :: Russian",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Utilities",
+]
+
+dependencies = [
+    "anime_parsers_ru>=1.17.0",
+    "beautifulsoup4>=4.15.0",
+    "requests>=2.34.2",
+    "rich>=15.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/anime-dlp/core"
+Repository = "https://github.com/anime-dlp/core"
+Issues = "https://github.com/anime-dlp/core/issues"
+
+[project.scripts]
+anime-dlp = "anime_dlp.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+anime_dlp = [
+    "core/assets/genre_posters/*.jpg",
+]

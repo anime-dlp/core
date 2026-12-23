@@ -1,0 +1,83 @@
+import argparse
+import sys
+from pathlib import Path
+
+from anime_dlp import __version__
+from anime_dlp.cli import run_cli
+from anime_dlp.cli.display import show_about, show_error
+from anime_dlp.config import DOWNLOAD_DIR
+from anime_dlp.logger import ConsoleLogger
+
+
+def main():
+    # Консоль Windows по умолчанию использует однобайтовую кодовую страницу
+    # (cp1252/cp1251 и т.п.), в которой нет кириллицы — без этого вывод
+    # текста программы (справка, подсказки, ошибки) падает с
+    # UnicodeEncodeError. На Linux/macOS stdout уже в UTF-8, reconfigure
+    # здесь безвреден.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(description="Anime Downloader (CLI)")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"anime-dlp {__version__}",
+    )
+    parser.add_argument(
+        "-a",
+        "--about",
+        action="store_true",
+        help="Показать информацию о программе и выйти",
+    )
+    parser.add_argument(
+        "-d", "--dir", default=None, help="Директория для скачивания"
+    )
+    parser.add_argument(
+        "--logging",
+        action="store_true",
+        help="Сохранять весь вывод консоли в anime-dlp.log",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Запустить графический интерфейс (если установлен пакет anime-dlp-desktop)",
+    )
+    args = parser.parse_args()
+
+    # До создания директорий и любых сетевых действий: --about только печатает.
+    if args.about:
+        show_about()
+        return
+
+    download_dir = Path(args.dir) if args.dir else DOWNLOAD_DIR
+    download_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run():
+        if args.gui:
+            try:
+                from anime_dlp_desktop import run_gui
+            except ImportError as exc:
+                show_error(
+                    "Графический интерфейс вынесен в отдельный пакет anime-dlp-desktop "
+                    f"({exc}). Установите его из https://github.com/anime-dlp/anime-dlp-desktop "
+                    "или используйте нативное приложение из https://github.com/anime-dlp/anime-dlp-apple."
+                )
+                sys.exit(1)
+
+            run_gui(download_dir)
+        else:
+            run_cli(download_dir)
+
+    if args.logging:
+        log_path = download_dir / "anime-dlp.log"
+        with ConsoleLogger(log_path):
+            _run()
+    else:
+        _run()
+
+
+if __name__ == "__main__":
+    main()
