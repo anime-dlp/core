@@ -7,7 +7,7 @@ name = "anime-dlp"
 version = "1.0.35"
 description = "Ядро и CLI-утилита для поиска, просмотра и скачивания аниме с плеера Kodik"
 readme = "README.md"
-requires-python = ">= 3.10"
+requires-python = ">= 3.12"
 license = "MIT"
 authors = [
     {name = "alttux"},
@@ -17,8 +17,6 @@ classifiers = [
     "Environment :: Console",
     "Natural Language :: Russian",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
