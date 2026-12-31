@@ -52,6 +52,23 @@ class WatchStatusTests(unittest.TestCase):
         status = watch_history.get_watch_status(item)
         self.assertEqual(status, watch_history.STATUS_WATCHED)
 
+    def test_status_watched_movie_with_shikimori_episodes_total(self):
+        # В реальных данных Kodik/Shikimori у полнометражных фильмов
+        # episodes_total=1 (и episodes_count=1), но series_count в Kodik — 0,
+        # поэтому фильм отмечается как просмотренная «серия» 0.
+        item = {
+            "shikimori_id": "movie_2",
+            "type": "anime",
+            "episodes_count": 1,
+            "material_data": {"anime_kind": "movie", "episodes_total": 1},
+        }
+        watch_history.save_position("movie_2", episode=0, position=300.0, duration=5400.0, series_count=0)
+        self.assertEqual(watch_history.get_watch_status(item), watch_history.STATUS_IN_PROGRESS)
+
+        watch_history.mark_watched("movie_2", episode=0, series_count=0)
+        self.assertTrue(watch_history.is_fully_watched("movie_2"))
+        self.assertEqual(watch_history.get_watch_status(item), watch_history.STATUS_WATCHED)
+
 
 if __name__ == "__main__":
     unittest.main()
