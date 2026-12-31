@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import threading
 
 from anime_parsers_ru import KodikList, KodikParser, errors
 from anime_parsers_ru.api_kodik import Api
 
 from anime_dlp.core import cache
+from anime_dlp.core.anime_info import extract_anime_info
 from anime_dlp.core.token_manager import load_token, save_token
 
 
@@ -227,17 +230,74 @@ def get_anime_by_shikimori_id(shikimori_id: str | int) -> dict | None:
     return None
 
 
+_SHIKIMORI_ANIME_ID_RE = re.compile(r"/animes/(?:z)?(\d+)")
+
+
+def _extract_related_anime_id(entry: dict) -> str | None:
+    url = entry.get("url")
+    if not isinstance(url, str):
+        return None
+    match = _SHIKIMORI_ANIME_ID_RE.search(url)
+    return match.group(1) if match else None
+
+
+def _fetch_kodik_poster(shikimori_id: str) -> str | None:
+    item = get_anime_by_shikimori_id(shikimori_id)
+    if not isinstance(item, dict):
+        return None
+    return extract_anime_info(item).poster_url
+
+
+def _enrich_related_posters(data: dict) -> None:
+    """Подменяет уменьшенные миниатюры Shikimori (`mini_alt_2x` / `main_alt_2x`)
+    в связанных аниме на тот же постер из Kodik, который используется при
+    прямом переходе к тайтлу."""
+    related = data.get("related")
+    if not isinstance(related, list):
+        return
+
+    targets: list[tuple[dict, str]] = []
+    unique_sids: list[str] = []
+    seen_sids: set[str] = set()
+    for entry in related:
+        if not isinstance(entry, dict):
+            continue
+        rel_sid = _extract_related_anime_id(entry)
+        if not rel_sid:
+            continue
+        targets.append((entry, rel_sid))
+        if rel_sid not in seen_sids:
+            seen_sids.add(rel_sid)
+            unique_sids.append(rel_sid)
+
+    if not targets:
+        return
+
+    if len(unique_sids) == 1:
+        posters = {unique_sids[0]: _fetch_kodik_poster(unique_sids[0])}
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(unique_sids))) as executor:
+            posters = dict(zip(unique_sids, executor.map(_fetch_kodik_poster, unique_sids)))
+
+    for entry, rel_sid in targets:
+        poster_url = posters.get(rel_sid)
+        if poster_url:
+            entry["picture"] = poster_url
+
+
 def get_shikimori_additional_info(
     shikimori_id: str | int | None, shikimori_url: str | None = None
 ) -> dict:
     """Получает доп. информацию с Shikimori (связанные аниме, авторы, скриншоты)
-    через parser.additional_anime_info(). Результат кэшируется в CACHE_DIR.
+    через parser.additional_anime_info(). Для связанных аниме постеры
+    синхронизируются с Kodik, чтобы всегда отдавалась та же вариация постера,
+    что и при прямом переходе к тайтлу. Результат кэшируется в CACHE_DIR.
     """
     if not shikimori_id and not shikimori_url:
         return {}
 
     sid = str(shikimori_id).strip() if shikimori_id else ""
-    cache_key = f"shiki_add:{sid or shikimori_url}"
+    cache_key = f"shiki_add:v2:{sid or shikimori_url}"
     cached = cache.get_cached_json(cache_key)
     if cached is not None:
         return cached
@@ -256,6 +316,7 @@ def get_shikimori_additional_info(
         parser = ShikimoriParser()
         data = parser.additional_anime_info(url)
         if isinstance(data, dict):
+            _enrich_related_posters(data)
             cache.store_json(cache_key, data)
             return data
     except Exception:

@@ -75,24 +75,111 @@ class AnimeServiceTests(unittest.TestCase):
         mock_parser.search_by_id.assert_called_once_with("5114", "shikimori")
         mock_store_json.assert_called_once_with("item:shikimori:5114", item)
 
+    @patch("anime_dlp.core.anime_service.get_anime_by_shikimori_id")
     @patch("anime_dlp.core.anime_service.cache.get_cached_json")
     @patch("anime_dlp.core.anime_service.cache.store_json")
     @patch("anime_parsers_ru.ShikimoriParser")
-    def test_get_shikimori_additional_info(self, mock_shiki_parser_cls, mock_store_json, mock_get_cache):
+    def test_get_shikimori_additional_info(
+        self, mock_shiki_parser_cls, mock_store_json, mock_get_cache, mock_get_by_id
+    ):
         from anime_dlp.core.anime_service import get_shikimori_additional_info
 
         mock_get_cache.return_value = None
         mock_instance = MagicMock()
         mock_instance.additional_anime_info.return_value = {
-            "related": [{"name": "Season 2", "url": "/animes/58514"}]
+            "related": [
+                {
+                    "name": "Season 2",
+                    "url": "/animes/58514-kusuriya",
+                    "picture": "https://img.shikiimg.com/uploads/poster/animes/58514/mini_alt_2x-abc.jpeg",
+                },
+                {
+                    "name": "Light Novel",
+                    "url": "/ranobe/86769-kusuriya",
+                    "picture": "https://img.shikiimg.com/uploads/poster/mangas/86769/mini_alt_2x-def.jpeg",
+                },
+            ]
         }
         mock_shiki_parser_cls.return_value = mock_instance
+        mock_get_by_id.return_value = {
+            "title": "Season 2",
+            "shikimori_id": "58514",
+            "material_data": {
+                "anime_poster_url": "https://shikimori.io/uploads/poster/animes/58514/full.jpeg",
+                "poster_url": "https://st.kp.yandex.net/images/film_big/5258557.jpg",
+            },
+        }
 
         res = get_shikimori_additional_info("54492")
         self.assertIn("related", res)
-        self.assertEqual(len(res["related"]), 1)
+        self.assertEqual(len(res["related"]), 2)
+        self.assertEqual(
+            res["related"][0]["picture"],
+            "https://shikimori.io/uploads/poster/animes/58514/full.jpeg",
+        )
+        self.assertEqual(
+            res["related"][1]["picture"],
+            "https://img.shikiimg.com/uploads/poster/mangas/86769/mini_alt_2x-def.jpeg",
+        )
+        mock_get_by_id.assert_called_once_with("58514")
         mock_instance.additional_anime_info.assert_called_once_with("https://shikimori.io/animes/z54492")
-        mock_store_json.assert_called_once_with("shiki_add:54492", res)
+        mock_store_json.assert_called_once_with("shiki_add:v2:54492", res)
+
+    @patch("anime_dlp.core.anime_service.get_anime_by_shikimori_id")
+    @patch("anime_dlp.core.anime_service.cache.get_cached_json")
+    @patch("anime_dlp.core.anime_service.cache.store_json")
+    @patch("anime_parsers_ru.ShikimoriParser")
+    def test_get_shikimori_additional_info_falls_back_when_missing_in_kodik(
+        self, mock_shiki_parser_cls, mock_store_json, mock_get_cache, mock_get_by_id
+    ):
+        from anime_dlp.core.anime_service import get_shikimori_additional_info
+
+        mock_get_cache.return_value = None
+        mock_instance = MagicMock()
+        mock_instance.additional_anime_info.return_value = {
+            "related": [
+                {
+                    "name": "Special",
+                    "url": "/animes/z56975-ona",
+                    "picture": "https://img.shikiimg.com/uploads/poster/animes/56975/main_alt_2x-111.jpeg",
+                },
+                {
+                    "name": "Upcoming",
+                    "url": "/animes/99999-upcoming",
+                    "picture": "https://img.shikiimg.com/uploads/poster/animes/99999/mini_alt_2x-222.jpeg",
+                },
+                {
+                    "name": "Special Duplicate",
+                    "url": "/animes/56975-ona",
+                    "picture": "https://img.shikiimg.com/uploads/poster/animes/56975/mini_alt_2x-333.jpeg",
+                },
+            ]
+        }
+        mock_shiki_parser_cls.return_value = mock_instance
+        mock_get_by_id.side_effect = lambda sid: (
+            {
+                "shikimori_id": "56975",
+                "material_data": {"poster_url": "https://shikimori.io/uploads/poster/animes/56975/full.jpeg"},
+            }
+            if sid == "56975"
+            else None
+        )
+
+        res = get_shikimori_additional_info("54492")
+        self.assertEqual(
+            res["related"][0]["picture"],
+            "https://shikimori.io/uploads/poster/animes/56975/full.jpeg",
+        )
+        self.assertEqual(
+            res["related"][1]["picture"],
+            "https://img.shikiimg.com/uploads/poster/animes/99999/mini_alt_2x-222.jpeg",
+        )
+        self.assertEqual(
+            res["related"][2]["picture"],
+            "https://shikimori.io/uploads/poster/animes/56975/full.jpeg",
+        )
+        self.assertEqual(sorted(c.args[0] for c in mock_get_by_id.call_args_list), ["56975", "99999"])
+        mock_store_json.assert_called_once_with("shiki_add:v2:54492", res)
 
 
 if __name__ == "__main__":
