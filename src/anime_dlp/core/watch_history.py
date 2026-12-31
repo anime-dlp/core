@@ -101,7 +101,7 @@ def get_watch_status(item: dict) -> str:
         positions = entry.get("positions", {})
         count = entry.get("series_count")
 
-    if not count:
+    if count is None:
         from anime_dlp.core.anime_info import extract_anime_info
 
         info = extract_anime_info(item)
