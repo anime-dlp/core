@@ -22,6 +22,11 @@ _API = {
     "get_shikimori_rating": "anime_service",
     "get_shikimori_reviews": "shikimori_reviews",
     "REVIEW_OPINIONS": "shikimori_reviews",
+    "get_shikimori_comments": "shikimori_comments",
+    "get_shikimori_topic_info": "shikimori_comments",
+    # shorts
+    "ShortsFeedSession": "shorts",
+    "compute_clip_window": "shorts",
     "get_download_link": "anime_service",
     "reset_parser": "anime_service",
     "GENRES": "anime_service",
@@ -66,6 +71,8 @@ _SUBMODULES = {
     "refresh",
     "genre_posters",
     "shikimori_reviews",
+    "shikimori_comments",
+    "shorts",
 }
 
 __all__ = sorted([*_API, *_SUBMODULES])
@@ -120,7 +127,15 @@ if TYPE_CHECKING:  # подсказки IDE/анализаторам без ре
         episode_range,
     )
     from anime_dlp.core.refresh import clear_all_caches
+    from anime_dlp.core.shikimori_comments import (
+        get_shikimori_comments,
+        get_shikimori_topic_info,
+    )
     from anime_dlp.core.shikimori_reviews import (
         REVIEW_OPINIONS,
         get_shikimori_reviews,
+    )
+    from anime_dlp.core.shorts import (
+        ShortsFeedSession,
+        compute_clip_window,
     )

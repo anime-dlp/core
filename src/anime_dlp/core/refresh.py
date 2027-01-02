@@ -6,7 +6,7 @@ KodikParser) плюс сохранённый токен Kodik; кнопка «О
 (DATA_DIR/favorites.json) кэшем не является и не трогается.
 """
 
-from anime_dlp.core import anime_service, cache, prefetch, token_manager
+from anime_dlp.core import anime_service, cache, prefetch, shorts, token_manager
 
 
 def clear_all_caches() -> None:
@@ -14,3 +14,4 @@ def clear_all_caches() -> None:
     token_manager.delete_token()
     anime_service.reset_parser()
     prefetch.clear()
+    shorts.clear_pool_cache()

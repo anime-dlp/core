@@ -23,6 +23,7 @@ DEFAULT_SETTINGS = {
     "palette": "system",  # "system", "gruvbox", "catppuccin", "monokai", "tokyo_night", "lgbtq"
     "download_dir": str(DOWNLOAD_DIR),
     "ask_download_folder": True,
+    "clips_auto_advance": True,
 }
 
 
@@ -88,7 +89,7 @@ def export_all_data() -> dict:
     - сохранённые варианты озвучки;
     - токен Kodik.
     """
-    from anime_dlp.core import favorites, token_manager, translations, watch_history
+    from anime_dlp.core import favorites, shorts, token_manager, translations, watch_history
 
     items = favorites.load()
     favorites_by_status: dict[str, list[dict]] = {
@@ -110,6 +111,7 @@ def export_all_data() -> dict:
         "watched": watch_history._load_locked(),
         "translations": translations._load_locked(),
         "token": token_manager.load_token(),
+        "shorts_profile": shorts.load_profile(),
     }
 
 
@@ -122,7 +124,7 @@ def import_all_data(data: dict) -> bool:
     if not isinstance(data, dict):
         return False
 
-    from anime_dlp.core import favorites, token_manager, translations, watch_history
+    from anime_dlp.core import favorites, shorts, token_manager, translations, watch_history
 
     # 1. Настройки
     imported_settings = data.get("settings")
@@ -154,6 +156,11 @@ def import_all_data(data: dict) -> bool:
     imported_token = data.get("token")
     if isinstance(imported_token, str) and imported_token.strip():
         token_manager.save_token(imported_token.strip())
+
+    # 6. Профиль рекомендаций «Клипов»
+    imported_shorts = data.get("shorts_profile")
+    if isinstance(imported_shorts, dict):
+        shorts.replace_profile(imported_shorts)
 
     return True
 

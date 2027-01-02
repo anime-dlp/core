@@ -1,0 +1,239 @@
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from anime_dlp.core import favorites, settings as app_settings, shorts
+
+
+def _make_candidate(
+    sid: str,
+    *,
+    title: str = "Test",
+    kind: str = "tv",
+    score: float = 8.0,
+    votes: int = 20000,
+    status: str = "released",
+    episodes: int = 24,
+    duration_minutes: int = 24,
+    year: int = 2022,
+    genres: list[str] | None = None,
+    studios: list[str] | None = None,
+    related_count: int = 2,
+    franchise: str = "",
+) -> shorts.AnimeCandidate:
+    return shorts.AnimeCandidate(
+        shikimori_id=sid,
+        title=title,
+        title_orig=None,
+        kind=kind,
+        score=score,
+        votes=votes,
+        status=status,
+        episodes=episodes,
+        episodes_aired=episodes,
+        duration_minutes=duration_minutes,
+        year=year,
+        aired_date=f"{year}-04-01",
+        rating="r",
+        franchise=franchise,
+        studios=studios or ["Madhouse"],
+        genres=genres or ["Экшен", "Драма"],
+        related_count=related_count,
+        completion_ratio=0.85,
+        watching_hype=0.1,
+        poster_url="https://shikimori.io/poster.jpg",
+        shikimori_url=f"https://shikimori.io/animes/z{sid}",
+    )
+
+
+class ShortsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.data_dir = self.tmp_path / "data"
+        self.cache_dir = self.tmp_path / "cache"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        self.patches = [
+            patch("anime_dlp.core.shorts.DATA_DIR", self.data_dir),
+            patch("anime_dlp.core.settings.DATA_DIR", self.data_dir),
+            patch("anime_dlp.core.favorites.DATA_DIR", self.data_dir),
+            patch("anime_dlp.core.cache._META_DIR", self.cache_dir / "meta"),
+            patch("anime_dlp.core.cache._IMAGES_DIR", self.cache_dir / "images"),
+        ]
+        for p in self.patches:
+            p.start()
+
+        shorts.reset_profile_cache()
+        shorts.clear_pool_cache()
+        app_settings._settings_data = None
+        favorites._items = None
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shorts.reset_profile_cache()
+        shorts.clear_pool_cache()
+        self.tmp.cleanup()
+
+    def test_compute_clip_window_respects_three_minute_margins(self):
+        rng = random.Random(42)
+        for dur in (420, 600, 1440, 5400):
+            for _ in range(40):
+                window = shorts.compute_clip_window(dur, rng=rng)
+                self.assertIsNotNone(window)
+                start, end = window
+                self.assertGreaterEqual(start, 180)
+                self.assertLessEqual(end, dur - 180)
+                self.assertGreaterEqual(end - start, 60)
+                self.assertLessEqual(end - start, 180)
+
+        # Слишком короткие серии отклоняются
+        self.assertIsNone(shorts.compute_clip_window(360, rng=rng))
+        self.assertIsNone(shorts.compute_clip_window(419, rng=rng))
+
+    def test_compute_clip_window_avoids_skip_segments(self):
+        rng = random.Random(7)
+        # Единственный чистый интервал внутри [180, 1260] — [400, 600]
+        skips = [(180, 400), (600, 1260)]
+        for _ in range(25):
+            window = shorts.compute_clip_window(1440, skip_segments=skips, rng=rng)
+            self.assertIsNotNone(window)
+            start, end = window
+            self.assertGreaterEqual(start, 400)
+            self.assertLessEqual(end, 600)
+
+    def test_normalize_filters_unsuitable_entries(self):
+        # Music / CM / PV отбрасываются
+        self.assertIsNone(
+            shorts.normalize_shikimori_entry({"id": "1", "kind": "music", "status": "released", "duration": 24, "episodes": 1})
+        )
+        # Короткометражки < 8 мин отбрасываются
+        self.assertIsNone(
+            shorts.normalize_shikimori_entry({"id": "2", "kind": "tv", "status": "released", "duration": 5, "episodes": 12})
+        )
+        # Онгоинг без вышедших серий отбрасывается
+        self.assertIsNone(
+            shorts.normalize_shikimori_entry({"id": "3", "kind": "tv", "status": "ongoing", "duration": 24, "episodes": 12, "episodesAired": 0})
+        )
+        # Валидный тайтл проходит и извлекает статистику
+        cand = shorts.normalize_shikimori_entry(
+            {
+                "id": "16498",
+                "name": "Shingeki no Kyojin",
+                "russian": "Атака титанов",
+                "kind": "tv",
+                "score": 8.6,
+                "status": "released",
+                "episodes": 25,
+                "episodesAired": 25,
+                "duration": 24,
+                "airedOn": {"year": 2013, "date": "2013-04-07"},
+                "rating": "r",
+                "franchise": "aot",
+                "studios": [{"id": "858", "name": "Wit Studio"}],
+                "genres": [{"russian": "Экшен"}, {"russian": "Драма"}],
+                "related": [{"anime": {"id": "2"}}, {"anime": {"id": "3"}}],
+                "scoresStats": [{"score": 9, "count": 10000}],
+                "statusesStats": [{"status": "completed", "count": 800}, {"status": "dropped", "count": 200}],
+                "poster": {"originalUrl": "https://shikimori.io/p.jpg"},
+                "url": "/animes/16498",
+            }
+        )
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand.title, "Атака титанов")
+        self.assertEqual(cand.votes, 10000)
+        self.assertAlmostEqual(cand.completion_ratio, 0.8)
+        self.assertEqual(cand.related_count, 2)
+        self.assertEqual(cand.poster_url, "https://shikimori.io/p.jpg")
+
+    def test_recommender_learns_from_likes_and_dislikes(self):
+        rec = shorts.ShortsRecommender(rng=random.Random(1))
+        action_a = _make_candidate("10", genres=["Экшен", "Сёнен"], studios=["MAPPA"], franchise="f1")
+        action_b = _make_candidate("11", genres=["Экшен", "Сёнен"], studios=["MAPPA"], franchise="f2")
+        slice_of_life = _make_candidate("20", genres=["Повседневность", "Комедия"], studios=["KyoAni"], year=2010, franchise="f3")
+
+        shorts.record_feedback(action_a.features_dict(), "like")
+        shorts.record_feedback(slice_of_life.features_dict(), "dislike")
+
+        profile = shorts.load_profile()
+        score_like_match = rec.score_candidate(action_b, profile)
+        score_disliked_id = rec.score_candidate(slice_of_life, profile)
+        self.assertLess(score_disliked_id, -5.0)
+
+        # Тайтл с похожими признаками на лайк выигрывает у похожего на дизлайк
+        slice_similar = _make_candidate("21", genres=["Повседневность", "Комедия"], studios=["KyoAni"], year=2010, franchise="f4")
+        score_dislike_match = rec.score_candidate(slice_similar, profile)
+        self.assertGreater(score_like_match, score_dislike_match)
+
+        # Анти-повтор франшизы штрафует продолжение той же франшизы
+        same_fr = _make_candidate("12", genres=["Экшен", "Сёнен"], studios=["MAPPA"], franchise="f1")
+        score_same_fr = rec.score_candidate(same_fr, profile, recent_franchises=["f1"])
+        self.assertLess(score_same_fr, score_like_match)
+
+    def test_profile_and_clips_auto_advance_backup_roundtrip(self):
+        c = _make_candidate("777", genres=["Фантастика"])
+        shorts.record_feedback(c.features_dict(), "like")
+        app_settings.set_setting("clips_auto_advance", False)
+
+        backup = self.tmp_path / "backup.json"
+        app_settings.export_all_data_to_file(backup)
+
+        # Сброс
+        shorts.reset_profile_cache()
+        (self.data_dir / "shorts_profile.json").unlink(missing_ok=True)
+        app_settings._settings_data = None
+        (self.data_dir / app_settings.SETTINGS_FILE).unlink(missing_ok=True)
+
+        self.assertEqual(shorts.load_profile()["liked_ids"], [])
+        self.assertTrue(app_settings.get_setting("clips_auto_advance"))
+
+        # Импорт
+        self.assertTrue(app_settings.import_all_data_from_file(backup))
+        self.assertIn("777", shorts.load_profile()["liked_ids"])
+        self.assertFalse(app_settings.get_setting("clips_auto_advance"))
+
+    def test_feed_session_buffers_and_refills_on_like(self):
+        fake_pool = [
+            _make_candidate(str(100 + i), title=f"Anime {i}", franchise=f"fr_{i}").to_cache_dict()
+            for i in range(10)
+        ]
+
+        def fake_info(sid: str):
+            return {
+                "series_count": 12,
+                "translations": [{"id": "610", "name": "AniLibria", "type": "Озвучка", "series_range": [1, 12]}],
+            }
+
+        def fake_link(sid: str, ep: int, tr_id: str):
+            return f"//cdn.example/{sid}/{ep}/", 720, [(0, 90), (1320, 1410)]
+
+        with patch("anime_dlp.core.shorts.fetch_shikimori_popular_pool_page", return_value=fake_pool), \
+             patch("anime_dlp.core.prefetch.get_or_fetch", side_effect=fake_info), \
+             patch("anime_dlp.core.shorts.get_download_link", side_effect=fake_link), \
+             patch("anime_dlp.core.shorts._probe_mp4", return_value=True):
+            session = shorts.ShortsFeedSession(preferred_quality=720, buffer_target=3)
+            try:
+                batch = session.next_batch(count=2)
+                self.assertEqual(len(batch), 2)
+                for clip in batch:
+                    self.assertGreaterEqual(clip["start_sec"], 180)
+                    self.assertLessEqual(clip["end_sec"], clip["est_episode_duration"] - 180)
+                    self.assertGreaterEqual(clip["clip_duration"], 60)
+                    self.assertLessEqual(clip["clip_duration"], 180)
+                    self.assertIn("raw_item_json", clip)
+
+                old_gen = session._generation
+                fb = session.record_feedback(batch[0]["clip_id"], "like")
+                self.assertTrue(fb["ok"])
+                self.assertEqual(fb["reaction"], "like")
+                self.assertGreater(session._generation, old_gen)
+            finally:
+                session.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

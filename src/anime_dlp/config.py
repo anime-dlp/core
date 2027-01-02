@@ -7,6 +7,7 @@ TOKEN_FILE = ".kodik_token"
 FAVORITES_FILE = "favorites.json"
 TRANSLATIONS_FILE = "translations.json"
 SETTINGS_FILE = "settings.json"
+SHORTS_PROFILE_FILE = "shorts_profile.json"
 
 # Внутри Flatpak каталог программы (/app) смонтирован только для чтения,
 # поэтому и загрузки, и токен уходят в пользовательские каталоги.
