@@ -241,6 +241,57 @@ def _extract_related_anime_id(entry: dict) -> str | None:
     return match.group(1) if match else None
 
 
+def get_shikimori_rating(
+    shikimori_id: str | int | None, shikimori_url: str | None = None
+) -> dict:
+    """Получает собственный рейтинг и число голосов с Shikimori (/api/animes/<id>),
+    а не MAL-рейтинг из material_data Kodik. Результат кэшируется в CACHE_DIR.
+    """
+    from anime_dlp.core.http import get_session
+    from anime_dlp.core.shikimori_reviews import _extract_numeric_id
+
+    clean_id = _extract_numeric_id(shikimori_id, shikimori_url)
+    if not clean_id:
+        return {}
+
+    cache_key = f"shiki_rating:v1:{clean_id}"
+    cached = cache.get_cached_json(cache_key)
+    if cached is not None:
+        return cached
+
+    url = f"https://shikimori.io/api/animes/{clean_id}"
+    try:
+        response = get_session().get(url, timeout=(8, 15), headers={"Referer": None})
+        response.raise_for_status()
+        raw = response.json()
+        if not isinstance(raw, dict):
+            return {}
+
+        score_raw = raw.get("score")
+        try:
+            score = float(score_raw) if score_raw not in (None, "", 0, "0", "0.0") else None
+        except (TypeError, ValueError):
+            score = None
+
+        votes: int | None = None
+        stats = raw.get("rates_scores_stats")
+        if isinstance(stats, list):
+            total_votes = sum(
+                int(entry["value"])
+                for entry in stats
+                if isinstance(entry, dict) and isinstance(entry.get("value"), (int, float))
+            )
+            if total_votes > 0:
+                votes = total_votes
+
+        result = {"score": score, "votes": votes}
+        if score is not None or votes is not None:
+            cache.store_json(cache_key, result)
+        return result
+    except Exception:
+        return {}
+
+
 def _fetch_kodik_poster(shikimori_id: str) -> str | None:
     item = get_anime_by_shikimori_id(shikimori_id)
     if not isinstance(item, dict):

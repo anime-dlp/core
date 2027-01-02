@@ -181,6 +181,39 @@ class AnimeServiceTests(unittest.TestCase):
         self.assertEqual(sorted(c.args[0] for c in mock_get_by_id.call_args_list), ["56975", "99999"])
         mock_store_json.assert_called_once_with("shiki_add:v2:54492", res)
 
+    @patch("anime_dlp.core.anime_service.cache.store_json")
+    @patch("anime_dlp.core.anime_service.cache.get_cached_json")
+    @patch("anime_dlp.core.http.get_session")
+    def test_get_shikimori_rating_parses_api_score_and_votes(
+        self, mock_get_session, mock_get_cache, mock_store_cache
+    ):
+        from anime_dlp import core
+
+        mock_get_cache.return_value = None
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "id": 52991,
+            "score": "8.85",
+            "rates_scores_stats": [
+                {"name": 10, "value": 34423},
+                {"name": 9, "value": 17216},
+            ],
+        }
+        mock_session = MagicMock()
+        mock_session.get.return_value = mock_resp
+        mock_get_session.return_value = mock_session
+
+        res = core.get_shikimori_rating("z52991")
+        mock_session.get.assert_called_once_with(
+            "https://shikimori.io/api/animes/52991",
+            timeout=(8, 15),
+            headers={"Referer": None},
+        )
+        self.assertAlmostEqual(res["score"], 8.85)
+        self.assertEqual(res["votes"], 51639)
+        mock_store_cache.assert_called_once_with("shiki_rating:v1:52991", res)
+
 
 if __name__ == "__main__":
     unittest.main()

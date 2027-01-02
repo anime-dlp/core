@@ -19,6 +19,7 @@ _API = {
     "get_genre_anime": "anime_service",
     "get_anime_by_shikimori_id": "anime_service",
     "get_shikimori_additional_info": "anime_service",
+    "get_shikimori_rating": "anime_service",
     "get_shikimori_reviews": "shikimori_reviews",
     "REVIEW_OPINIONS": "shikimori_reviews",
     "get_download_link": "anime_service",
@@ -96,6 +97,7 @@ if TYPE_CHECKING:  # подсказки IDE/анализаторам без ре
         get_genre_anime,
         get_popular_anime,
         get_shikimori_additional_info,
+        get_shikimori_rating,
         reset_parser,
         search_anime,
     )
