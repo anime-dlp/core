@@ -75,6 +75,11 @@ class AnimeInfoTests(unittest.TestCase):
         self.assertEqual(rows.get("Год"), "2026")
         self.assertEqual(rows.get("Сезон"), "Осень")
         self.assertEqual(rows.get("Статус"), "Онгоинг")
+        self.assertIn("Рейтинг", rows)
+
+        rows_no_rating = dict(build_detail_rows(info, include_rating=False))
+        self.assertNotIn("Рейтинг", rows_no_rating)
+        self.assertEqual(rows_no_rating.get("Студия"), "OLM")
 
     def test_has_any_info_with_only_year(self):
         info = AnimeInfo(

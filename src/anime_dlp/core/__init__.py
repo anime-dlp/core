@@ -19,6 +19,8 @@ _API = {
     "get_genre_anime": "anime_service",
     "get_anime_by_shikimori_id": "anime_service",
     "get_shikimori_additional_info": "anime_service",
+    "get_shikimori_reviews": "shikimori_reviews",
+    "REVIEW_OPINIONS": "shikimori_reviews",
     "get_download_link": "anime_service",
     "reset_parser": "anime_service",
     "GENRES": "anime_service",
@@ -62,6 +64,7 @@ _SUBMODULES = {
     "prefetch",
     "refresh",
     "genre_posters",
+    "shikimori_reviews",
 }
 
 __all__ = sorted([*_API, *_SUBMODULES])
@@ -115,3 +118,7 @@ if TYPE_CHECKING:  # подсказки IDE/анализаторам без ре
         episode_range,
     )
     from anime_dlp.core.refresh import clear_all_caches
+    from anime_dlp.core.shikimori_reviews import (
+        REVIEW_OPINIONS,
+        get_shikimori_reviews,
+    )

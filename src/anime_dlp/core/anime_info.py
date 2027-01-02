@@ -181,7 +181,9 @@ def has_any_info(info: AnimeInfo) -> bool:
     )
 
 
-def build_detail_rows(info: AnimeInfo) -> list[tuple[str, str]]:
+def build_detail_rows(
+    info: AnimeInfo, include_rating: bool = True
+) -> list[tuple[str, str]]:
     """Упорядоченные пары (подпись, значение) для компактного блока
     характеристик в шапке страницы аниме. Строки с отсутствующими данными
     просто не включаются в список — GUI не должен показывать пустые
@@ -207,7 +209,7 @@ def build_detail_rows(info: AnimeInfo) -> list[tuple[str, str]]:
     if info.status:
         rows.append(("Статус", info.status))
 
-    if info.score:
+    if include_rating and info.score:
         rating = str(info.score)
         if info.votes:
             rating += f" ({info.votes} голосов)"
