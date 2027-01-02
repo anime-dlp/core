@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+import threading
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -27,10 +28,46 @@ _STATUS_LABELS = {
     "rewatching": "Пересматриваю",
 }
 
-_ANIME_ID_RE = re.compile(r"/animes/(?:z)?(\d+)")
+_ANIME_ID_RE = re.compile(r"/animes/[a-zA-Z]?(\d+)")
+_ANIME_SLUG_RE = re.compile(r"/animes/([a-zA-Z]?\d+(?:-[^/?#]+)?)")
 _DIGITS_RE = re.compile(r"(\d+)")
 _SCORE_CLASS_RE = re.compile(r"^score-(\d+)$")
 _SHIKIMORI_REVIEWS_HOST = "https://shikimori.io"
+
+_slug_lock = threading.Lock()
+_resolved_slugs: dict[str, str] = {}
+
+
+def clear_slug_cache() -> None:
+    """Сбрасывает in-memory кэш канонических слагов аниме Shikimori."""
+    with _slug_lock:
+        _resolved_slugs.clear()
+
+
+def _extract_anime_slug(url: str | None, clean_id: str) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    match = _ANIME_SLUG_RE.search(url)
+    if not match:
+        return None
+    slug = match.group(1).strip()
+    digits = _DIGITS_RE.search(slug)
+    if not digits or digits.group(1) != clean_id:
+        return None
+    return slug
+
+
+def _fetch_canonical_slug(clean_id: str) -> str | None:
+    url = f"{_SHIKIMORI_REVIEWS_HOST}/api/animes/{clean_id}"
+    try:
+        resp = get_session().get(url, timeout=(8, 15), headers={"Referer": None})
+        resp.raise_for_status()
+        raw = resp.json()
+        if isinstance(raw, dict):
+            return _extract_anime_slug(raw.get("url"), clean_id)
+    except Exception:
+        return None
+    return None
 
 
 def _extract_numeric_id(
@@ -57,8 +94,8 @@ def _normalize_opinion(opinion: str | None) -> str:
     return "all"
 
 
-def _build_reviews_url(clean_id: str, opinion: str, page: int) -> str:
-    url = f"{_SHIKIMORI_REVIEWS_HOST}/animes/{clean_id}/reviews"
+def _build_reviews_url(anime_ref: str, opinion: str, page: int) -> str:
+    url = f"{_SHIKIMORI_REVIEWS_HOST}/animes/{anime_ref}/reviews"
     if opinion in ("positive", "neutral", "negative"):
         url += f"/{opinion}"
     if page > 1:
@@ -272,9 +309,43 @@ def get_shikimori_reviews(
     if cached is not None:
         return cached
 
-    url = _build_reviews_url(clean_id, norm_opinion, norm_page)
-    response = get_session().get(url, timeout=(10, 20), headers={"Referer": None})
+    with _slug_lock:
+        cached_slug = _resolved_slugs.get(clean_id)
+    url_slug = _extract_anime_slug(shikimori_url, clean_id)
+    primary_ref = cached_slug or url_slug or clean_id
+
+    session = get_session()
+    tried_refs: set[str] = set()
+    used_ref = primary_ref
+
+    def _fetch_for_ref(ref: str):
+        tried_refs.add(ref)
+        url = _build_reviews_url(ref, norm_opinion, norm_page)
+        return session.get(url, timeout=(10, 20), headers={"Referer": None})
+
+    response = _fetch_for_ref(primary_ref)
+
+    if response.status_code == 404:
+        z_ref = f"z{clean_id}"
+        if z_ref not in tried_refs:
+            used_ref = z_ref
+            response = _fetch_for_ref(z_ref)
+
+    if response.status_code == 404:
+        canonical = _fetch_canonical_slug(clean_id)
+        if canonical and canonical not in tried_refs:
+            used_ref = canonical
+            response = _fetch_for_ref(canonical)
+
     response.raise_for_status()
+
+    resp_url = getattr(response, "url", None)
+    resolved_slug = _extract_anime_slug(resp_url, clean_id) if isinstance(resp_url, str) else None
+    if not resolved_slug and isinstance(used_ref, str) and used_ref != clean_id:
+        resolved_slug = used_ref
+    if resolved_slug:
+        with _slug_lock:
+            _resolved_slugs[clean_id] = resolved_slug
 
     result = parse_shikimori_reviews_html(
         response.text, opinion=norm_opinion, page=norm_page

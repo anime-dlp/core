@@ -5,6 +5,7 @@ from anime_dlp import core
 from anime_dlp.core.shikimori_reviews import (
     _build_reviews_url,
     _extract_numeric_id,
+    clear_slug_cache,
     get_shikimori_reviews,
     parse_shikimori_reviews_html,
 )
@@ -96,6 +97,12 @@ SAMPLE_REVIEWS_HTML = """
 
 
 class ShikimoriReviewsTests(unittest.TestCase):
+    def setUp(self):
+        clear_slug_cache()
+
+    def tearDown(self):
+        clear_slug_cache()
+
     def test_extract_numeric_id_and_build_url(self):
         self.assertEqual(_extract_numeric_id("z52991"), "52991")
         self.assertEqual(
@@ -169,6 +176,107 @@ class ShikimoriReviewsTests(unittest.TestCase):
         )
         self.assertEqual(len(result["reviews"]), 2)
         mock_store_cache.assert_called_once()
+
+    @patch("anime_dlp.core.shikimori_reviews.cache.store_json")
+    @patch("anime_dlp.core.shikimori_reviews.cache.get_cached_json", return_value=None)
+    @patch("anime_dlp.core.shikimori_reviews.get_session")
+    def test_get_shikimori_reviews_falls_back_to_z_prefix_and_caches_slug(
+        self, mock_get_session, _mock_get_cache, _mock_store_cache
+    ):
+        resp_404 = MagicMock()
+        resp_404.status_code = 404
+        resp_404.url = "https://shikimori.io/animes/5114/reviews"
+
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.url = "https://shikimori.io/animes/z5114-fullmetal-alchemist-brotherhood/reviews"
+        resp_200.text = SAMPLE_REVIEWS_HTML
+        resp_200.raise_for_status.return_value = None
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [resp_404, resp_200, resp_200]
+        mock_get_session.return_value = mock_session
+
+        res1 = get_shikimori_reviews("5114", opinion="all", page=1)
+        self.assertEqual(len(res1["reviews"]), 2)
+        self.assertEqual(
+            [c.args[0] for c in mock_session.get.call_args_list],
+            [
+                "https://shikimori.io/animes/5114/reviews",
+                "https://shikimori.io/animes/z5114/reviews",
+            ],
+        )
+
+        # Повторный запрос должен сразу использовать закэшированный канонический слаг
+        res2 = get_shikimori_reviews("5114", opinion="positive", page=2)
+        self.assertEqual(len(res2["reviews"]), 2)
+        self.assertEqual(
+            mock_session.get.call_args_list[-1].args[0],
+            "https://shikimori.io/animes/z5114-fullmetal-alchemist-brotherhood/reviews/positive/page/2",
+        )
+
+    @patch("anime_dlp.core.shikimori_reviews.cache.store_json")
+    @patch("anime_dlp.core.shikimori_reviews.cache.get_cached_json", return_value=None)
+    @patch("anime_dlp.core.shikimori_reviews.get_session")
+    def test_get_shikimori_reviews_falls_back_to_api_canonical_slug(
+        self, mock_get_session, _mock_get_cache, _mock_store_cache
+    ):
+        resp_404 = MagicMock()
+        resp_404.status_code = 404
+
+        resp_api = MagicMock()
+        resp_api.status_code = 200
+        resp_api.raise_for_status.return_value = None
+        resp_api.json.return_value = {"url": "/animes/x5114-fullmetal-alchemist-brotherhood"}
+
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.url = "https://shikimori.io/animes/x5114-fullmetal-alchemist-brotherhood/reviews"
+        resp_200.text = SAMPLE_REVIEWS_HTML
+        resp_200.raise_for_status.return_value = None
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [resp_404, resp_404, resp_api, resp_200]
+        mock_get_session.return_value = mock_session
+
+        res = get_shikimori_reviews("5114", opinion="all", page=1)
+        self.assertEqual(len(res["reviews"]), 2)
+        self.assertEqual(
+            [c.args[0] for c in mock_session.get.call_args_list],
+            [
+                "https://shikimori.io/animes/5114/reviews",
+                "https://shikimori.io/animes/z5114/reviews",
+                "https://shikimori.io/api/animes/5114",
+                "https://shikimori.io/animes/x5114-fullmetal-alchemist-brotherhood/reviews",
+            ],
+        )
+
+    @patch("anime_dlp.core.shikimori_reviews.cache.store_json")
+    @patch("anime_dlp.core.shikimori_reviews.cache.get_cached_json", return_value=None)
+    @patch("anime_dlp.core.shikimori_reviews.get_session")
+    def test_get_shikimori_reviews_uses_slug_from_shikimori_url_directly(
+        self, mock_get_session, _mock_get_cache, _mock_store_cache
+    ):
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.url = "https://shikimori.io/animes/z5114-fullmetal-alchemist-brotherhood/reviews"
+        resp_200.text = SAMPLE_REVIEWS_HTML
+        resp_200.raise_for_status.return_value = None
+
+        mock_session = MagicMock()
+        mock_session.get.return_value = resp_200
+        mock_get_session.return_value = mock_session
+
+        res = get_shikimori_reviews(
+            "5114",
+            "https://shikimori.one/animes/z5114-fullmetal-alchemist-brotherhood",
+        )
+        self.assertEqual(len(res["reviews"]), 2)
+        mock_session.get.assert_called_once_with(
+            "https://shikimori.io/animes/z5114-fullmetal-alchemist-brotherhood/reviews",
+            timeout=(10, 20),
+            headers={"Referer": None},
+        )
 
 
 if __name__ == "__main__":
