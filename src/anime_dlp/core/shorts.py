@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from anime_dlp.config import DATA_DIR, SHORTS_PROFILE_FILE
-from anime_dlp.core import cache, favorites, prefetch, translations, watch_history
+from anime_dlp.core import cache, favorites, prefetch, settings, translations, watch_history
 from anime_dlp.core.anime_info import extract_anime_info
 from anime_dlp.core.anime_service import get_download_link
 from anime_dlp.core.http import TIMEOUT, get_session
@@ -105,6 +105,19 @@ _pool_lock = threading.Lock()
 _pool_pages_mem: dict[int, list[dict]] = {}
 _last_gql_request_at = 0.0
 _gql_rate_lock = threading.Lock()
+
+# --- Счётчик активных интерактивных (не-scoped) сессий клипов ---------------
+_active_sessions_lock = threading.Lock()
+_active_sessions_count = 0
+
+# --- Низкоприоритетная фоновая предзагрузка клипов ---------------------------
+_BG_PREFETCH_TARGET = 4
+_bg_lock = threading.Lock()
+_bg_generation = 0
+_bg_stop_event = threading.Event()
+_bg_ready_queue: deque[dict] = deque()
+_bg_queued_sids: set[str] = set()
+_bg_thread: threading.Thread | None = None
 
 # --- Профиль пользователя ----------------------------------------------------
 _profile_lock = threading.Lock()
@@ -213,9 +226,314 @@ def reset_profile_cache() -> None:
 
 
 def clear_pool_cache() -> None:
-    """Сбрасывает in-memory кэш пула Shikimori (не затрагивает профиль пользователя)."""
+    """Сбрасывает in-memory кэш пула Shikimori и очередь фоновой предзагрузки
+    клипов (не затрагивает профиль пользователя)."""
     with _pool_lock:
         _pool_pages_mem.clear()
+    clear_prefetch_cache()
+
+
+def _has_active_interactive_session() -> bool:
+    with _active_sessions_lock:
+        return _active_sessions_count > 0
+
+
+def _is_bg_cancelled(gen: int) -> bool:
+    if _bg_stop_event.is_set():
+        return True
+    with _bg_lock:
+        if gen != _bg_generation:
+            return True
+    if _has_active_interactive_session():
+        return True
+    if not settings.get_setting("clips_prefetch", True):
+        return True
+    return False
+
+
+def _wait_for_low_priority_slot(gen: int, quiet_seconds: float) -> bool:
+    while True:
+        if _is_bg_cancelled(gen):
+            return False
+        if prefetch.wait_until_idle(timeout=0.5, quiet_seconds=quiet_seconds):
+            return not _is_bg_cancelled(gen)
+
+
+def _bg_resolve_one_clip(
+    pool_candidates: list[AnimeCandidate],
+    recommender: ShortsRecommender,
+    rng: random.Random,
+    preferred_quality: int,
+    exclude_sids: set[str],
+    queued_sids: list[str],
+    queued_franchises: list[str],
+    last_genres: list[str],
+) -> tuple[dict, AnimeCandidate] | None:
+    profile = load_profile()
+    recent_clips = profile.get("recent_clips") or []
+    recent_sids = [str(r.get("sid") or "") for r in recent_clips if r.get("sid")]
+    recent_fr = [str(r.get("franchise") or "") for r in recent_clips if r.get("franchise")]
+    shown_pairs = {
+        (str(r.get("sid")), int(r.get("ep", -1)))
+        for r in recent_clips
+    }
+
+    local_exclude = set(exclude_sids)
+    for _ in range(6):
+        cand = recommender.pick_next_candidate(
+            pool_candidates,
+            profile,
+            exclude_sids=local_exclude,
+            recent_sids_order=recent_sids + queued_sids,
+            recent_franchises=recent_fr + queued_franchises,
+            prev_genres=last_genres,
+        )
+        if cand is None:
+            return None
+        sid = cand.shikimori_id
+        local_exclude.add(sid)
+
+        if cache.get_cached_json(f"shorts_unavail:v1:{sid}", max_age=_UNAVAIL_TTL_SECONDS):
+            continue
+        try:
+            info_res = prefetch.get_or_fetch(sid)
+        except Exception:
+            try:
+                cache.store_json(f"shorts_unavail:v1:{sid}", True)
+            except Exception:
+                pass
+            continue
+        translations_raw = (info_res or {}).get("translations") or []
+        if not translations_raw:
+            try:
+                cache.store_json(f"shorts_unavail:v1:{sid}", True)
+            except Exception:
+                pass
+            continue
+        series_count = (info_res or {}).get("series_count")
+        tr = _pick_translation(translations_raw, sid)
+        if tr is None or not tr.get("id"):
+            continue
+        eps = episode_range(series_count, tr) or [0]
+        unseen_eps = [ep for ep in eps if (sid, ep) not in shown_pairs]
+        chosen_ep = rng.choice(unseen_eps or eps)
+        try:
+            link, max_quality, skip = get_download_link(sid, chosen_ep, str(tr["id"]))
+        except Exception:
+            continue
+        if not link:
+            continue
+        skip_segments = tuple((int(a), int(b)) for a, b in (skip or []) if b > a)
+        est_dur = cand.est_episode_duration_sec
+        if est_dur < MIN_EPISODE_DURATION_SECONDS:
+            est_dur = 24 * 60
+        window = compute_clip_window(est_dur, skip_segments=skip_segments, rng=rng)
+        if window is None:
+            continue
+        start_sec, end_sec = window
+        max_q = int(max_quality)
+        supports_mp4 = _probe_mp4(link, max_q)
+        ep_src = EpisodeSource(
+            episode=chosen_ep,
+            link=link,
+            max_quality=max_q,
+            skip_segments=skip_segments,
+            supports_mp4=supports_mp4,
+        )
+        picked_q = ep_src.pick_quality(preferred_quality)
+        raw_item = _build_raw_item(cand)
+        clip = {
+            "clip_id": uuid.uuid4().hex[:12],
+            "shikimori_id": sid,
+            "title": cand.title,
+            "title_orig": cand.title_orig,
+            "year": cand.year,
+            "score": cand.score if cand.score > 0 else None,
+            "status": cand.status,
+            "kind": cand.kind,
+            "genres": list(cand.genres),
+            "studios": list(cand.studios),
+            "related_count": cand.related_count,
+            "poster_url": cand.poster_url,
+            "shikimori_url": cand.shikimori_url,
+            "episode": int(chosen_ep),
+            "series_count": int(series_count) if series_count is not None else 0,
+            "translation_id": str(tr["id"]),
+            "translation_name": str(tr.get("name") or ""),
+            "translation_type": str(tr.get("type") or ""),
+            "translation_raw_json": json.dumps(tr, ensure_ascii=False),
+            "qualities": list(ep_src.qualities),
+            "picked_quality": picked_q,
+            "stream_url": ep_src.stream_url(picked_q),
+            "hls_url": ep_src.hls_url(picked_q),
+            "supports_mp4": bool(ep_src.supports_mp4),
+            "stream_urls": {str(q): ep_src.stream_url(q) for q in ep_src.qualities},
+            "hls_urls": {str(q): ep_src.hls_url(q) for q in ep_src.qualities},
+            "start_sec": int(start_sec),
+            "end_sec": int(end_sec),
+            "clip_duration": int(end_sec - start_sec),
+            "est_episode_duration": int(est_dur),
+            "skip_segments": [[int(a), int(b)] for a, b in skip_segments],
+            "reaction": None,
+            "is_favorite": favorites.is_favorite(sid),
+            "raw_item_json": json.dumps(raw_item, ensure_ascii=False),
+            "_features": cand.features_dict(),
+        }
+        return clip, cand
+    return None
+
+
+def _bg_prefetch_worker(
+    gen: int,
+    target_count: int,
+    preferred_quality: int,
+    quiet_seconds: float,
+) -> None:
+    global _bg_thread
+    try:
+        recommender = ShortsRecommender()
+        rng = random.Random()
+        pool_candidates: list[AnimeCandidate] = []
+        seen_pool: set[str] = set()
+        queued_sids: list[str] = []
+        queued_franchises: list[str] = []
+        last_genres: list[str] = []
+
+        if not _wait_for_low_priority_slot(gen, quiet_seconds):
+            return
+
+        for page in (1, 2):
+            if not _wait_for_low_priority_slot(gen, quiet_seconds):
+                return
+            try:
+                raw_page = fetch_shikimori_popular_pool_page(page, _POOL_PAGE_SIZE)
+            except Exception:
+                break
+            if not raw_page:
+                break
+            for entry in raw_page:
+                cand = AnimeCandidate.from_cache_dict(entry)
+                if cand.shikimori_id and cand.shikimori_id not in seen_pool:
+                    pool_candidates.append(cand)
+                    seen_pool.add(cand.shikimori_id)
+
+        if not pool_candidates:
+            return
+
+        while True:
+            if not _wait_for_low_priority_slot(gen, quiet_seconds):
+                return
+            with _bg_lock:
+                if gen != _bg_generation or len(_bg_ready_queue) >= target_count:
+                    return
+                exclude = set(_bg_queued_sids)
+            resolved = _bg_resolve_one_clip(
+                pool_candidates,
+                recommender,
+                rng,
+                preferred_quality,
+                exclude,
+                queued_sids,
+                queued_franchises,
+                last_genres,
+            )
+            if resolved is None:
+                return
+            clip, cand = resolved
+            with _bg_lock:
+                if gen != _bg_generation or _bg_stop_event.is_set():
+                    return
+                if cand.shikimori_id not in _bg_queued_sids:
+                    _bg_ready_queue.append(clip)
+                    _bg_queued_sids.add(cand.shikimori_id)
+                    queued_sids.append(cand.shikimori_id)
+                    if cand.franchise:
+                        queued_franchises.append(cand.franchise)
+                    last_genres = list(cand.genres)
+                if len(_bg_ready_queue) >= target_count:
+                    return
+            # Вежливая пауза между фоновыми клипами, чтобы не мешать UI/сети
+            if _bg_stop_event.wait(0.35):
+                return
+    finally:
+        with _bg_lock:
+            if _bg_thread is threading.current_thread():
+                _bg_thread = None
+
+
+def start_background_prefetch(
+    target_count: int = _BG_PREFETCH_TARGET,
+    preferred_quality: int = DEFAULT_QUALITY,
+    quiet_seconds: float = 1.5,
+) -> bool:
+    """Запускает низкоприоритетную фоновую предзагрузку клипов в одном потоке.
+
+    Не стартует, если опция `clips_prefetch` выключена или уже открыта активная
+    интерактивная лента клипов. Возвращает True, если предзагрузка активна или буфер уже полон."""
+    global _bg_thread, _bg_generation
+    target = max(1, min(10, int(target_count)))
+    if not settings.get_setting("clips_prefetch", True):
+        return False
+    if _has_active_interactive_session():
+        return False
+
+    with _bg_lock:
+        if len(_bg_ready_queue) >= target:
+            return True
+        if _bg_thread is not None and _bg_thread.is_alive():
+            return True
+        _bg_generation += 1
+        gen = _bg_generation
+        _bg_stop_event.clear()
+        worker = threading.Thread(
+            target=_bg_prefetch_worker,
+            args=(gen, target, int(preferred_quality or DEFAULT_QUALITY), max(0.0, float(quiet_seconds))),
+            name="shorts-bg-prefetch",
+            daemon=True,
+        )
+        _bg_thread = worker
+        worker.start()
+        return True
+
+
+def cancel_background_prefetch(*, clear_queue: bool = False) -> None:
+    """Останавливает фоновую предзагрузку клипов; при `clear_queue=True` очищает буфер."""
+    global _bg_generation
+    with _bg_lock:
+        _bg_generation += 1
+        _bg_stop_event.set()
+        if clear_queue:
+            _bg_ready_queue.clear()
+            _bg_queued_sids.clear()
+
+
+def clear_prefetch_cache() -> None:
+    """Полностью останавливает и очищает буфер фоновой предзагрузки клипов."""
+    cancel_background_prefetch(clear_queue=True)
+
+
+def prefetched_clips_count() -> int:
+    """Количество готовых клипов в фоновом предзагруженном буфере."""
+    with _bg_lock:
+        return len(_bg_ready_queue)
+
+
+def consume_prefetched_clips(max_count: int | None = None) -> list[dict]:
+    """Останавливает фоновую предзагрузку и забирает накопленные клипы."""
+    global _bg_generation
+    with _bg_lock:
+        _bg_generation += 1
+        _bg_stop_event.set()
+        out: list[dict] = []
+        limit = len(_bg_ready_queue) if max_count is None else max(0, int(max_count))
+        while _bg_ready_queue and len(out) < limit:
+            clip = _bg_ready_queue.popleft()
+            sid = str(clip.get("shikimori_id") or "")
+            _bg_queued_sids.discard(sid)
+            out.append(clip)
+        if not _bg_ready_queue:
+            _bg_queued_sids.clear()
+        return out
 
 
 # --- Классификация признаков -------------------------------------------------
@@ -1234,6 +1552,27 @@ class ShortsFeedSession:
 
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="shorts-prefetch")
 
+        self._counted_active = False
+        if self._scoped_candidate is None:
+            global _active_sessions_count
+            with _active_sessions_lock:
+                _active_sessions_count += 1
+                self._counted_active = True
+            # Перехватываем заранее предзагруженные в фоне клипы для мгновенного старта
+            preloaded = consume_prefetched_clips()
+            for clip in preloaded:
+                sid = str(clip.get("shikimori_id") or "")
+                self._ready_queue.append(clip)
+                if sid:
+                    self._queued_sids_history.append(sid)
+                feats = clip.get("_features") or {}
+                fr = str(feats.get("franchise") or "").strip()
+                if fr:
+                    self._queued_franchises_history.append(fr)
+                genres = clip.get("genres") or []
+                if genres:
+                    self._last_genres = list(genres)
+
     def warm_up(self) -> None:
         """Запускает фоновую предзагрузку клипов сразу после создания сессии."""
         self._schedule_refill()
@@ -1754,4 +2093,10 @@ class ShortsFeedSession:
         with self._lock:
             self._closed = True
             self._ready_queue.clear()
+            counted = self._counted_active
+            self._counted_active = False
+        if counted:
+            global _active_sessions_count
+            with _active_sessions_lock:
+                _active_sessions_count = max(0, _active_sessions_count - 1)
         self._executor.shutdown(wait=False, cancel_futures=True)

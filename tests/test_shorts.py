@@ -331,6 +331,139 @@ class ShortsTests(unittest.TestCase):
             finally:
                 session.close()
 
+    def test_prefetch_idle_tracking_clears_on_exception(self):
+        import threading
+        from anime_dlp.core import prefetch
+
+        prefetch.clear()
+        self.assertTrue(prefetch.is_idle())
+        self.assertEqual(prefetch.pending_count(), 0)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_fail(sid: str):
+            started.set()
+            release.wait(timeout=2.0)
+            raise RuntimeError("boom")
+
+        with patch("anime_dlp.core.prefetch.get_anime_info", side_effect=slow_fail):
+            prefetch.prefetch("900001")
+            self.assertTrue(started.wait(timeout=1.0))
+            self.assertFalse(prefetch.is_idle())
+            self.assertEqual(prefetch.pending_count(), 1)
+            self.assertFalse(prefetch.wait_until_idle(timeout=0.05))
+            release.set()
+            self.assertTrue(prefetch.wait_until_idle(timeout=2.0, quiet_seconds=0.0))
+            self.assertTrue(prefetch.is_idle())
+            self.assertEqual(prefetch.pending_count(), 0)
+
+    def test_background_prefetch_respects_setting_and_waits_for_card_prefetch(self):
+        import threading
+        import time
+        from anime_dlp.core import prefetch, refresh
+
+        fake_pool = [
+            _make_candidate(str(300 + i), title=f"BgAnime {i}", franchise=f"bf_{i}").to_cache_dict()
+            for i in range(6)
+        ]
+
+        # 1. При выключенной опции ничего не запускается
+        app_settings.set_setting("clips_prefetch", False)
+        self.assertFalse(shorts.start_background_prefetch(target_count=2, quiet_seconds=0.0))
+        self.assertEqual(shorts.prefetched_clips_count(), 0)
+
+        # 2. При включённой опции фоновый предзагрузчик ждёт завершения prefetch.prefetch()
+        app_settings.set_setting("clips_prefetch", True)
+        gate_started = threading.Event()
+        gate_release = threading.Event()
+        resolve_times: list[float] = []
+        info_finished_at = {"t": 0.0}
+
+        def slow_card_info(sid: str):
+            gate_started.set()
+            gate_release.wait(timeout=2.0)
+            info_finished_at["t"] = time.monotonic()
+            return {"series_count": 12, "translations": []}
+
+        def fake_info(sid: str):
+            return {
+                "series_count": 12,
+                "translations": [{"id": "610", "name": "AniLibria", "type": "Озвучка", "series_range": [1, 12]}],
+            }
+
+        def fake_link(sid: str, ep: int, tr_id: str):
+            resolve_times.append(time.monotonic())
+            return f"//cdn.example/{sid}/{ep}/", 720, []
+
+        with patch("anime_dlp.core.prefetch.get_anime_info", side_effect=slow_card_info), \
+             patch("anime_dlp.core.shorts.fetch_shikimori_popular_pool_page", return_value=fake_pool), \
+             patch("anime_dlp.core.prefetch.get_or_fetch", side_effect=fake_info), \
+             patch("anime_dlp.core.shorts.get_download_link", side_effect=fake_link), \
+             patch("anime_dlp.core.shorts._probe_mp4", return_value=True):
+            prefetch.clear()
+            prefetch.prefetch("900002")
+            self.assertTrue(gate_started.wait(timeout=1.0))
+
+            self.assertTrue(shorts.start_background_prefetch(target_count=2, quiet_seconds=0.0))
+            time.sleep(0.12)
+            # Пока карточка ещё грузится, клипы не начали резолвиться
+            self.assertEqual(resolve_times, [])
+
+            gate_release.set()
+            deadline = time.monotonic() + 4.0
+            while shorts.prefetched_clips_count() < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            self.assertEqual(shorts.prefetched_clips_count(), 2)
+            self.assertGreaterEqual(resolve_times[0], info_finished_at["t"])
+            # История просмотренных не засоряется фоновой предзагрузкой
+            self.assertEqual(shorts.load_profile()["recent_clips"], [])
+
+            # refresh.clear_all_caches() сбрасывает и пул, и очередь предзагрузки клипов
+            refresh.clear_all_caches()
+            self.assertEqual(shorts.prefetched_clips_count(), 0)
+
+    def test_session_consumes_prefetched_clips_on_start(self):
+        fake_pool = [
+            _make_candidate(str(400 + i), title=f"PreAnime {i}", franchise=f"pf_{i}").to_cache_dict()
+            for i in range(4)
+        ]
+        preloaded_clip = {
+            "clip_id": "pre1",
+            "shikimori_id": "400",
+            "title": "PreAnime 0",
+            "genres": ["Экшен"],
+            "episode": 3,
+            "est_episode_duration": 1440,
+            "start_sec": 300,
+            "end_sec": 420,
+            "clip_duration": 120,
+            "qualities": [360, 720],
+            "picked_quality": 720,
+            "stream_url": "https://cdn.example/720.mp4",
+            "hls_url": "https://cdn.example/720.m3u8",
+            "stream_urls": {"360": "https://cdn.example/360.mp4", "720": "https://cdn.example/720.mp4"},
+            "hls_urls": {"360": "https://cdn.example/360.m3u8", "720": "https://cdn.example/720.m3u8"},
+            "_features": _make_candidate("400", franchise="pf_0").features_dict(),
+        }
+        shorts.clear_prefetch_cache()
+        with shorts._bg_lock:
+            shorts._bg_ready_queue.append(preloaded_clip)
+            shorts._bg_queued_sids.add("400")
+
+        self.assertEqual(shorts.prefetched_clips_count(), 1)
+        with patch("anime_dlp.core.shorts.fetch_shikimori_popular_pool_page", return_value=fake_pool):
+            session = shorts.ShortsFeedSession(preferred_quality=720, buffer_target=2)
+            try:
+                self.assertEqual(shorts.prefetched_clips_count(), 0)
+                batch = session.next_batch(count=1)
+                self.assertEqual(len(batch), 1)
+                self.assertEqual(batch[0]["clip_id"], "pre1")
+                self.assertIn("400", session._queued_sids_history)
+            finally:
+                session.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ DEFAULT_SETTINGS = {
     "download_dir": str(DOWNLOAD_DIR),
     "ask_download_folder": True,
     "clips_auto_advance": True,
+    "clips_prefetch": True,
 }
 
 

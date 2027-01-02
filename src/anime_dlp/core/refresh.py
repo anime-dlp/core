@@ -15,3 +15,4 @@ def clear_all_caches() -> None:
     anime_service.reset_parser()
     prefetch.clear()
     shorts.clear_pool_cache()
+    shorts.clear_prefetch_cache()
