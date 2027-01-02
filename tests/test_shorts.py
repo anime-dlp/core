@@ -279,6 +279,58 @@ class ShortsTests(unittest.TestCase):
             finally:
                 session.close()
 
+    def test_scoped_anime_session_generates_infinite_non_overlapping_clips_and_caches_links(self):
+        raw_item = {
+            "title": "Стальной алхимик: Братство",
+            "shikimori_id": "5114",
+            "year": 2009,
+            "type": "anime-serial",
+            "material_data": {
+                "anime_kind": "tv",
+                "anime_status": "released",
+                "anime_genres": ["Сёнен", "Экшен"],
+                "anime_studios": ["Bones"],
+                "shikimori_rating": 9.1,
+                "episodes_total": 3,
+                "duration": 24,
+            },
+        }
+        tr = {"id": "610", "name": "AniLibria", "type": "Озвучка", "series_range": [1, 3]}
+
+        link_calls: list[int] = []
+
+        def fake_link(sid: str, ep: int, tr_id: str):
+            self.assertEqual(sid, "5114")
+            self.assertEqual(tr_id, "610")
+            link_calls.append(ep)
+            return f"//cdn.example/5114/{ep}/", 720, [(0, 90), (1320, 1410)]
+
+        with patch("anime_dlp.core.prefetch.get_or_fetch", return_value={"series_count": 3, "translations": [tr]}), \
+             patch("anime_dlp.core.shorts.get_download_link", side_effect=fake_link), \
+             patch("anime_dlp.core.shorts._probe_mp4", return_value=True):
+            session = shorts.ShortsFeedSession(preferred_quality=720, buffer_target=3, anime_item=raw_item, translation=tr)
+            try:
+                # 6 клипов = 2 полных круга по 3 сериям
+                clips = [session.next_batch(count=1)[0] for _ in range(6)]
+                self.assertEqual(len(clips), 6)
+                for c in clips:
+                    self.assertEqual(c["shikimori_id"], "5114")
+                    self.assertEqual(c["translation_id"], "610")
+                    self.assertGreaterEqual(c["start_sec"], 180)
+                    self.assertLessEqual(c["end_sec"], 1440 - 180)
+
+                # Все 3 серии должны быть выбраны в первом круге, без повторных запросов к Kodik
+                self.assertEqual(set(link_calls), {1, 2, 3})
+                self.assertEqual(len(link_calls), 3)
+
+                # Лайк не должен сбрасывать буфер моно-ленты
+                old_gen = session._generation
+                fb = session.record_feedback(clips[0]["clip_id"], "like")
+                self.assertTrue(fb["ok"])
+                self.assertEqual(session._generation, old_gen)
+            finally:
+                session.close()
+
 
 if __name__ == "__main__":
     unittest.main()

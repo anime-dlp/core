@@ -31,6 +31,7 @@ from typing import Any, Sequence
 
 from anime_dlp.config import DATA_DIR, SHORTS_PROFILE_FILE
 from anime_dlp.core import cache, favorites, prefetch, translations, watch_history
+from anime_dlp.core.anime_info import extract_anime_info
 from anime_dlp.core.anime_service import get_download_link
 from anime_dlp.core.http import TIMEOUT, get_session
 from anime_dlp.core.jsonstore import load_json_file, save_json_file
@@ -1122,10 +1123,78 @@ def _build_raw_item(cand: AnimeCandidate) -> dict[str, Any]:
     }
 
 
-class ShortsFeedSession:
-    """Управляет бесконечной лентой клипов с фоновым буфером предзагрузки."""
+_LINK_CACHE_TTL_SECONDS = 30 * 60
 
-    def __init__(self, preferred_quality: int = DEFAULT_QUALITY, buffer_target: int = 6):
+
+def candidate_from_raw_item(item: dict[str, Any]) -> AnimeCandidate:
+    """Строит `AnimeCandidate` из сырого элемента каталога/деталей (Kodik/Shikimori)
+    для режима бесконечной ленты клипов по конкретному аниме."""
+    info = extract_anime_info(item)
+    md = item.get("material_data") or {}
+    sid = str(item.get("shikimori_id") or "").strip()
+
+    raw_kind = str(md.get("anime_kind") or "").strip().lower()
+    if not raw_kind:
+        raw_kind = "movie" if str(item.get("type") or "").strip().lower() == "anime" else "tv"
+
+    raw_status = str(md.get("anime_status") or "").strip().lower()
+    if raw_status not in ("released", "ongoing"):
+        ru_status = str(info.status or "").strip().lower()
+        raw_status = "ongoing" if "онгоинг" in ru_status else "released"
+
+    dur = int(info.duration or 0)
+    if dur <= 0:
+        dur = 90 if raw_kind == "movie" else 24
+
+    eps_total = int(info.episodes_total or 0)
+    eps_aired = int(info.episodes_aired or eps_total or (1 if raw_kind == "movie" else 0))
+
+    shiki_url = str(md.get("shikimori_url") or "").strip() or None
+    if not shiki_url and sid:
+        slug = sid if sid.startswith("z") else f"z{sid}"
+        shiki_url = f"{_SHIKIMORI_HOST}/animes/{slug}"
+
+    title = str(item.get("title") or md.get("anime_title") or md.get("title") or "Anime").strip()
+
+    return AnimeCandidate(
+        shikimori_id=sid,
+        title=title,
+        title_orig=info.title_orig,
+        kind=raw_kind,
+        score=float(info.score or 0.0),
+        votes=int(info.votes or 0),
+        status=raw_status,
+        episodes=eps_total,
+        episodes_aired=eps_aired,
+        duration_minutes=dur,
+        year=info.year,
+        aired_date=str(md.get("aired_at") or "").strip() or None,
+        rating=str(info.age_rating or "unknown").strip().lower(),
+        franchise=str(md.get("franchise") or "").strip(),
+        studios=list(info.studios or []),
+        genres=list(info.genres or []),
+        related_count=0,
+        completion_ratio=0.5,
+        watching_hype=0.0,
+        poster_url=info.poster_url,
+        shikimori_url=shiki_url,
+    )
+
+
+class ShortsFeedSession:
+    """Управляет бесконечной лентой клипов с фоновым буфером предзагрузки.
+
+    Если передан `anime_item`, работает в режиме моно-ленты: бесконечно подбирает
+    непересекающиеся 1–3 минутные отрывки из серий (или фильма) этого аниме."""
+
+    def __init__(
+        self,
+        preferred_quality: int = DEFAULT_QUALITY,
+        buffer_target: int = 6,
+        *,
+        anime_item: dict | None = None,
+        translation: dict | None = None,
+    ):
         self.preferred_quality = int(preferred_quality or DEFAULT_QUALITY)
         self.buffer_target = max(2, int(buffer_target))
         self._recommender = ShortsRecommender()
@@ -1133,6 +1202,21 @@ class ShortsFeedSession:
         self._lock = threading.Lock()
         self._closed = False
         self._generation = 0
+
+        self._scoped_candidate: AnimeCandidate | None = (
+            candidate_from_raw_item(anime_item) if isinstance(anime_item, dict) else None
+        )
+        self._scoped_raw_item: dict | None = (
+            dict(anime_item) if isinstance(anime_item, dict) else None
+        )
+        self._scoped_translation: dict | None = (
+            dict(translation) if isinstance(translation, dict) and translation.get("id") else None
+        )
+        self._scoped_info_cache: dict | None = None
+        self._scoped_info_lock = threading.Lock()
+        self._episode_bag: list[int] = []
+        self._ep_link_cache: dict[int, tuple[float, EpisodeSource]] = {}
+        self._ep_recent_windows: dict[int, list[tuple[int, int]]] = {}
 
         self._pool_candidates: list[AnimeCandidate] = []
         self._loaded_pages: set[int] = set()
@@ -1339,7 +1423,162 @@ class ShortsFeedSession:
             return "dislike"
         return None
 
+    def _get_scoped_info(self, sid: str) -> dict | None:
+        with self._scoped_info_lock:
+            if self._scoped_info_cache is not None:
+                return self._scoped_info_cache
+            try:
+                info_res = prefetch.get_or_fetch(sid)
+            except Exception:
+                return None
+            if isinstance(info_res, dict):
+                self._scoped_info_cache = info_res
+            return self._scoped_info_cache
+
+    def _draw_scoped_episode(self, eps: list[int]) -> int:
+        pool = eps or [0]
+        with self._lock:
+            if not self._episode_bag:
+                bag = list(pool)
+                self._rng.shuffle(bag)
+                self._episode_bag = bag
+            return self._episode_bag.pop()
+
+    def _get_scoped_episode_source(self, sid: str, episode: int, tr_id: str) -> EpisodeSource | None:
+        now = time.monotonic()
+        with self._lock:
+            cached = self._ep_link_cache.get(episode)
+            if cached and (now - cached[0]) < _LINK_CACHE_TTL_SECONDS:
+                return cached[1]
+        try:
+            link, max_quality, skip = get_download_link(sid, episode, tr_id)
+        except Exception:
+            return None
+        if not link:
+            return None
+        skip_segments = tuple((int(a), int(b)) for a, b in (skip or []) if b > a)
+        max_q = int(max_quality)
+        supports_mp4 = _probe_mp4(link, max_q)
+        ep_src = EpisodeSource(
+            episode=episode,
+            link=link,
+            max_quality=max_q,
+            skip_segments=skip_segments,
+            supports_mp4=supports_mp4,
+        )
+        with self._lock:
+            self._ep_link_cache[episode] = (time.monotonic(), ep_src)
+        return ep_src
+
+    def _resolve_scoped_clip(self) -> dict | None:
+        cand = self._scoped_candidate
+        if cand is None or not cand.shikimori_id:
+            return None
+        sid = cand.shikimori_id
+
+        info_res = self._get_scoped_info(sid)
+        translations_raw = (info_res or {}).get("translations") or []
+        series_count = (info_res or {}).get("series_count")
+
+        tr = self._scoped_translation or _pick_translation(translations_raw, sid)
+        if tr is None or not tr.get("id"):
+            return None
+
+        eps = episode_range(series_count, tr)
+        if not eps:
+            eps = [0]
+
+        chosen_ep = self._draw_scoped_episode(eps)
+        ep_src = self._get_scoped_episode_source(sid, chosen_ep, str(tr["id"]))
+        if ep_src is None:
+            return None
+
+        est_dur = cand.est_episode_duration_sec
+        if est_dur < MIN_EPISODE_DURATION_SECONDS:
+            est_dur = (90 * 60) if cand.kind == "movie" else (24 * 60)
+
+        with self._lock:
+            recent_wins = list(self._ep_recent_windows.get(chosen_ep, ()))
+
+        window = compute_clip_window(
+            est_dur,
+            skip_segments=tuple(ep_src.skip_segments) + tuple(recent_wins),
+            rng=self._rng,
+        )
+        if window is None:
+            with self._lock:
+                self._ep_recent_windows[chosen_ep] = []
+            window = compute_clip_window(
+                est_dur, skip_segments=ep_src.skip_segments, rng=self._rng
+            )
+        if window is None:
+            return None
+
+        start_sec, end_sec = window
+        with self._lock:
+            hist = self._ep_recent_windows.setdefault(chosen_ep, [])
+            hist.append((int(start_sec), int(end_sec)))
+            if len(hist) > 12:
+                self._ep_recent_windows[chosen_ep] = hist[-12:]
+
+        picked_q = ep_src.pick_quality(self.preferred_quality)
+        raw_item = self._scoped_raw_item if self._scoped_raw_item is not None else _build_raw_item(cand)
+
+        return {
+            "clip_id": uuid.uuid4().hex[:12],
+            "shikimori_id": sid,
+            "title": cand.title,
+            "title_orig": cand.title_orig,
+            "year": cand.year,
+            "score": cand.score if cand.score > 0 else None,
+            "status": cand.status,
+            "kind": cand.kind,
+            "genres": list(cand.genres),
+            "studios": list(cand.studios),
+            "related_count": cand.related_count,
+            "poster_url": cand.poster_url,
+            "shikimori_url": cand.shikimori_url,
+            "episode": int(chosen_ep),
+            "series_count": int(series_count) if series_count is not None else 0,
+            "translation_id": str(tr["id"]),
+            "translation_name": str(tr.get("name") or ""),
+            "translation_type": str(tr.get("type") or ""),
+            "translation_raw_json": json.dumps(tr, ensure_ascii=False),
+            "qualities": list(ep_src.qualities),
+            "picked_quality": picked_q,
+            "stream_url": ep_src.stream_url(picked_q),
+            "hls_url": ep_src.hls_url(picked_q),
+            "supports_mp4": bool(ep_src.supports_mp4),
+            "stream_urls": {str(q): ep_src.stream_url(q) for q in ep_src.qualities},
+            "hls_urls": {str(q): ep_src.hls_url(q) for q in ep_src.qualities},
+            "start_sec": int(start_sec),
+            "end_sec": int(end_sec),
+            "clip_duration": int(end_sec - start_sec),
+            "est_episode_duration": int(est_dur),
+            "skip_segments": [[int(a), int(b)] for a, b in ep_src.skip_segments],
+            "reaction": self._current_reaction(sid),
+            "is_favorite": favorites.is_favorite(sid),
+            "raw_item_json": json.dumps(raw_item, ensure_ascii=False),
+            "_features": cand.features_dict(),
+        }
+
     def _prefetch_one(self, generation: int) -> dict | None:
+        if self._scoped_candidate is not None:
+            for _ in range(4):
+                if self._closed:
+                    return None
+                with self._lock:
+                    if generation != self._generation:
+                        return None
+                clip = self._resolve_scoped_clip()
+                if clip is not None:
+                    with self._lock:
+                        if generation == self._generation and not self._closed:
+                            self._ready_queue.append(clip)
+                            return clip
+                    return None
+            return None
+
         for _ in range(6):
             if self._closed:
                 return None
@@ -1500,7 +1739,8 @@ class ShortsFeedSession:
         clip["reaction"] = new_reaction
 
         # При явной реакции (like/dislike) пересчитываем ещё не выданный хвост буфера
-        if str(event).strip().lower() in ("like", "dislike"):
+        # (в моно-ленте одного аниме буфер не сбрасываем)
+        if self._scoped_candidate is None and str(event).strip().lower() in ("like", "dislike"):
             with self._lock:
                 self._generation += 1
                 self._ready_queue.clear()
