@@ -234,6 +234,51 @@ class ShortsTests(unittest.TestCase):
             finally:
                 session.close()
 
+    def test_next_batch_single_prefers_first_completed_and_supports_quality_override(self):
+        import time
+
+        fake_pool = [
+            _make_candidate(str(200 + i), title=f"StreamAnime {i}", franchise=f"sf_{i}").to_cache_dict()
+            for i in range(6)
+        ]
+
+        def fake_info(sid: str):
+            return {
+                "series_count": 12,
+                "translations": [{"id": "610", "name": "AniLibria", "type": "Озвучка", "series_range": [1, 12]}],
+            }
+
+        def fake_link(sid: str, ep: int, tr_id: str):
+            # Первый вызов искусственно задерживаем, чтобы проверить FIRST_COMPLETED
+            if sid == "200":
+                time.sleep(0.35)
+            return f"//cdn.example/{sid}/{ep}/", 720, []
+
+        with patch("anime_dlp.core.shorts.fetch_shikimori_popular_pool_page", return_value=fake_pool), \
+             patch("anime_dlp.core.prefetch.get_or_fetch", side_effect=fake_info), \
+             patch("anime_dlp.core.shorts.get_download_link", side_effect=fake_link), \
+             patch("anime_dlp.core.shorts._probe_mp4", return_value=True):
+            session = shorts.ShortsFeedSession(preferred_quality=720, buffer_target=4)
+            try:
+                session.warm_up()
+                # Запрашиваем 1 клип в ускоренном качестве 360p
+                fast_batch = session.next_batch(count=1, preferred_quality=360)
+                self.assertEqual(len(fast_batch), 1)
+                fast_clip = fast_batch[0]
+                self.assertEqual(fast_clip["picked_quality"], 360)
+                self.assertIn("360.mp4", fast_clip["stream_url"])
+                # Все качества сохранены для последующего фонового апгрейда
+                self.assertIn("720", fast_clip["stream_urls"])
+                self.assertIn("720", fast_clip["hls_urls"])
+
+                # Следующий запрос в обычном качестве возвращает 720p
+                hq_batch = session.next_batch(count=1, preferred_quality=720)
+                self.assertEqual(len(hq_batch), 1)
+                self.assertEqual(hq_batch[0]["picked_quality"], 720)
+                self.assertIn("720.mp4", hq_batch[0]["stream_url"])
+            finally:
+                session.close()
+
 
 if __name__ == "__main__":
     unittest.main()

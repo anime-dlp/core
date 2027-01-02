@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -1125,7 +1125,7 @@ def _build_raw_item(cand: AnimeCandidate) -> dict[str, Any]:
 class ShortsFeedSession:
     """Управляет бесконечной лентой клипов с фоновым буфером предзагрузки."""
 
-    def __init__(self, preferred_quality: int = DEFAULT_QUALITY, buffer_target: int = 5):
+    def __init__(self, preferred_quality: int = DEFAULT_QUALITY, buffer_target: int = 6):
         self.preferred_quality = int(preferred_quality or DEFAULT_QUALITY)
         self.buffer_target = max(2, int(buffer_target))
         self._recommender = ShortsRecommender()
@@ -1148,7 +1148,11 @@ class ShortsFeedSession:
         self._last_genres: list[str] = []
         self._unavailable_sids: set[str] = set()
 
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="shorts-prefetch")
+        self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="shorts-prefetch")
+
+    def warm_up(self) -> None:
+        """Запускает фоновую предзагрузку клипов сразу после создания сессии."""
+        self._schedule_refill()
 
     def _ensure_pool_pages(self, min_pages: int = 2) -> None:
         with self._pool_load_lock:
@@ -1382,8 +1386,29 @@ class ShortsFeedSession:
     def _strip_internal(self, clip: dict) -> dict:
         return {k: v for k, v in clip.items() if not k.startswith("_")}
 
-    def next_batch(self, count: int = 3) -> list[dict]:
-        """Возвращает до `count` готовых клипов и дозаполняет фоновый буфер."""
+    def _apply_preferred_quality(self, clip: dict, preferred_quality: int | None) -> None:
+        if preferred_quality is None:
+            return
+        qualities = sorted(int(q) for q in (clip.get("qualities") or []) if q)
+        if not qualities:
+            return
+        pref = int(preferred_quality)
+        candidates = [q for q in qualities if q <= pref]
+        picked = max(candidates) if candidates else min(qualities)
+        clip["picked_quality"] = picked
+        stream_urls = clip.get("stream_urls") or {}
+        hls_urls = clip.get("hls_urls") or {}
+        if str(picked) in stream_urls:
+            clip["stream_url"] = stream_urls[str(picked)]
+        if str(picked) in hls_urls:
+            clip["hls_url"] = hls_urls[str(picked)]
+
+    def next_batch(self, count: int = 1, preferred_quality: int | None = None) -> list[dict]:
+        """Возвращает до `count` готовых клипов и дозаполняет фоновый буфер.
+
+        Если передан `preferred_quality` (например `360` в ускоренном режиме),
+        подставляет соответствующий URL из уже разрешённых `stream_urls`/`hls_urls`,
+        сохраняя остальные качества для последующего фонового апгрейда."""
         target = max(1, min(10, int(count)))
         result: list[dict] = []
 
@@ -1396,7 +1421,7 @@ class ShortsFeedSession:
         # Запускаем предзагрузку, если не хватило
         self._schedule_refill()
 
-        # Дожидаемся недостающих клипов из inflight-воркеров / доразрешаем
+        # Дожидаемся любого первого завершившегося воркера (FIRST_COMPLETED)
         attempts = 0
         while len(result) < target and attempts < target * 4 and not self._closed:
             attempts += 1
@@ -1407,10 +1432,7 @@ class ShortsFeedSession:
                 self._prune_inflight_locked()
                 pending = list(self._inflight)
             if pending:
-                try:
-                    pending[0].result(timeout=20.0)
-                except Exception:
-                    pass
+                wait(pending, timeout=20.0, return_when=FIRST_COMPLETED)
                 with self._lock:
                     while self._ready_queue and len(result) < target:
                         result.append(self._ready_queue.popleft())
@@ -1435,9 +1457,10 @@ class ShortsFeedSession:
                     oldest_key = next(iter(self._served_clips))
                     self._served_clips.pop(oldest_key, None)
             record_clip_shown(sid, clip["episode"], (clip.get("_features") or {}).get("franchise", ""))
-            # Обновляем динамические поля (избранное/реакция)
+            # Обновляем динамические поля (избранное/реакция/качество)
             clip["is_favorite"] = favorites.is_favorite(sid)
             clip["reaction"] = self._current_reaction(sid)
+            self._apply_preferred_quality(clip, preferred_quality)
             public_batch.append(self._strip_internal(clip))
 
         self._schedule_refill()
